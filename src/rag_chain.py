@@ -3,14 +3,14 @@ Builds a history-aware RAG (retrieval-augmented generation) chain
 backed by Groq's hosted LLMs.
 """
 
-from langchain_groq import ChatGroq
 from langchain_classic.chains import create_history_aware_retriever, create_retrieval_chain
 from langchain_classic.chains.combine_documents import create_stuff_documents_chain
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_groq import ChatGroq
 
 
 def build_rag_chain(vectorstore, groq_api_key: str, model_name: str = "llama-3.3-70b-versatile",
-                     temperature: float = 0.2, k: int = 4):
+                    temperature: float = 0.2, k: int = 4, use_mmr: bool = True):
     """
     Args:
         vectorstore: a FAISS (or other) vector store with .as_retriever()
@@ -18,16 +18,25 @@ def build_rag_chain(vectorstore, groq_api_key: str, model_name: str = "llama-3.3
         model_name: Groq-hosted model id
         temperature: sampling temperature
         k: number of chunks to retrieve per query
+        use_mmr: use Maximal Marginal Relevance so the k chunks are relevant AND diverse
+            (avoids returning near-duplicate overlapping chunks)
     """
     if not groq_api_key:
         raise ValueError("A Groq API key is required to build the RAG chain.")
 
-    retriever = vectorstore.as_retriever(search_kwargs={"k": k})
+    if use_mmr:
+        retriever = vectorstore.as_retriever(
+            search_type="mmr", search_kwargs={"k": k, "fetch_k": max(20, k * 4)}
+        )
+    else:
+        retriever = vectorstore.as_retriever(search_kwargs={"k": k})
 
     llm = ChatGroq(
         groq_api_key=groq_api_key,
         model_name=model_name,
         temperature=temperature,
+        streaming=True,
+        max_retries=2,
     )
 
     contextualize_q_prompt = ChatPromptTemplate.from_messages([
