@@ -7,11 +7,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import streamlit as st
 from dotenv import load_dotenv
-from langchain_core.messages import HumanMessage, AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from src.document_loader import process_and_split_pdf
-from src.vectorstore import create_vectorstore
 from src.rag_chain import build_rag_chain
+from src.utils import format_sources, friendly_error, trim_history
+from src.vectorstore import create_vectorstore
 
 # --------------------------------------------------------------------------------------
 # Setup
@@ -189,7 +190,7 @@ st.markdown(f"""
 # --------------------------------------------------------------------------------------
 defaults = {
     "chat_history": [],       # [{"role": "user"/"assistant", "content": str, "sources": [...]}]
-    "rag_chain": None,
+    "vectorstore": None,      # kept in session so sidebar settings apply without re-embedding
     "doc_stats": None,        # {"files": int, "pages": int, "chunks": int, "names": [...]}
 }
 for key, val in defaults.items():
@@ -267,11 +268,7 @@ with st.sidebar:
                 progress.progress(0.7, text="Building vector index...")
                 vectorstore = create_vectorstore(all_splits)
 
-                progress.progress(0.9, text="Initializing chat model...")
-                st.session_state.rag_chain = build_rag_chain(
-                    vectorstore, groq_api_key, model_name=model_name,
-                    temperature=temperature, k=top_k,
-                )
+                st.session_state.vectorstore = vectorstore
                 st.session_state.doc_stats = {
                     "files": len(uploaded_files),
                     "pages": total_pages,
@@ -338,7 +335,7 @@ st.write("")
 # --------------------------------------------------------------------------------------
 # Main chat
 # --------------------------------------------------------------------------------------
-if st.session_state.rag_chain is None:
+if st.session_state.vectorstore is None:
     st.info("👈 Upload one or more PDFs in the sidebar and click **Process documents** to start chatting.")
 else:
     if stats:
@@ -360,40 +357,41 @@ else:
         with st.chat_message("user"):
             st.markdown(prompt)
 
-        # Build proper LangChain message objects from prior turns (before this new question)
+               # Build LangChain message objects from prior turns (trimmed to save free-tier tokens)
         lc_history = []
-        for m in st.session_state.chat_history[:-1]:
-            if m["role"] == "user":
-                lc_history.append(HumanMessage(content=m["content"]))
-            else:
-                lc_history.append(AIMessage(content=m["content"]))
+        for m in trim_history(st.session_state.chat_history[:-1], max_messages=6):
+            cls = HumanMessage if m["role"] == "user" else AIMessage
+            lc_history.append(cls(content=m["content"]))
 
         with st.chat_message("assistant"):
-            with st.spinner("Thinking..."):
-                try:
-                    response = st.session_state.rag_chain.invoke({
-                        "input": prompt,
-                        "chat_history": lc_history,
-                    })
-                    answer = response.get("answer", response) if isinstance(response, dict) else response
+            try:
+                if not groq_api_key:
+                    raise ValueError("A Groq API key is required. Add it in the sidebar or .env.")
+                # Cheap to build (no model loading), so sidebar changes to model / temperature /
+                # k take effect immediately without re-processing the PDFs.
+                chain = build_rag_chain(
+                    st.session_state.vectorstore, groq_api_key, model_name=model_name,
+                    temperature=temperature, k=top_k,
+                )
+                holder = {"context": []}
 
-                    sources = []
-                    for doc in response.get("context", []) if isinstance(response, dict) else []:
-                        page = doc.metadata.get("page", "?")
-                        source_name = doc.metadata.get("source", "document")
-                        source_name = os.path.basename(str(source_name))
-                        snippet = doc.page_content[:280] + ("..." if len(doc.page_content) > 280 else "")
-                        sources.append({"label": f"{source_name} · page {page}", "snippet": snippet})
+                def answer_stream():
+                    for chunk in chain.stream({"input": prompt, "chat_history": lc_history}):
+                        if "context" in chunk:
+                            holder["context"] = chunk["context"]
+                        if chunk.get("answer"):
+                            yield chunk["answer"]
 
-                    st.markdown(answer)
-                    if sources:
-                        with st.expander(f"🔎 {len(sources)} source excerpt(s)"):
-                            for s in sources:
-                                st.markdown(f'<span class="source-chip">{s["label"]}</span>', unsafe_allow_html=True)
-                                st.caption(s["snippet"])
+                answer = st.write_stream(answer_stream())
+                sources = format_sources(holder["context"])
+                if sources:
+                    with st.expander(f"🔎 {len(sources)} source excerpt(s)"):
+                        for s_ in sources:
+                            st.markdown(f'<span class="source-chip">{s_["label"]}</span>', unsafe_allow_html=True)
+                            st.caption(s_["snippet"])
 
-                    st.session_state.chat_history.append({
-                        "role": "assistant", "content": answer, "sources": sources,
-                    })
-                except Exception as e:
-                    st.error(f"Error generating response: {e}")
+                st.session_state.chat_history.append({
+                    "role": "assistant", "content": answer, "sources": sources,
+                })
+            except Exception as e:
+                st.error(friendly_error(e))
