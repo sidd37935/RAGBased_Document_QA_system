@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 from datetime import datetime
 
 # Ensure Python finds the 'src' directory relative to app.py
@@ -9,6 +10,8 @@ import streamlit as st
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage
 
+from src.analytics_db import log_interaction, set_feedback
+from src.chat_features import generate_doc_insights
 from src.document_loader import process_and_split_pdf
 from src.rag_chain import build_rag_chain
 from src.utils import format_sources, friendly_error, trim_history
@@ -190,6 +193,8 @@ st.markdown(f"""
 # --------------------------------------------------------------------------------------
 defaults = {
     "chat_history": [],       # [{"role": "user"/"assistant", "content": str, "sources": [...]}]
+    "insights": None,         # {"summary": str, "questions": [str]} generated after processing
+    "pending_prompt": None,   # set by suggested-question / regenerate buttons
     "vectorstore": None,      # kept in session so sidebar settings apply without re-embedding
     "doc_stats": None,        # {"files": int, "pages": int, "chunks": int, "names": [...]}
 }
@@ -269,6 +274,9 @@ with st.sidebar:
                 vectorstore = create_vectorstore(all_splits)
 
                 st.session_state.vectorstore = vectorstore
+
+                progress.progress(0.85, text="Writing summary & suggested questions...")
+                st.session_state.insights = generate_doc_insights(all_splits, groq_api_key, model_name)
                 st.session_state.doc_stats = {
                     "files": len(uploaded_files),
                     "pages": total_pages,
@@ -293,7 +301,8 @@ with st.sidebar:
     with col_b:
         if st.button("♻️ Reset all", use_container_width=True):
             st.session_state.chat_history = []
-            st.session_state.rag_chain = None
+            st.session_state.vectorstore = None
+            st.session_state.insights = None
             st.session_state.doc_stats = None
             st.rerun()
 
@@ -335,6 +344,27 @@ st.write("")
 # --------------------------------------------------------------------------------------
 # Main chat
 # --------------------------------------------------------------------------------------
+def render_sources(sources):
+    if sources:
+        with st.expander(f"🔎 {len(sources)} source excerpt(s)"):
+            for s_ in sources:
+                st.markdown(f'<span class="source-chip">{s_["label"]}</span>', unsafe_allow_html=True)
+                st.caption(s_["snippet"])
+
+
+def render_feedback(msg):
+    """👍/👎 under an assistant answer; the rating is saved to the analytics DB."""
+    if not hasattr(st, "feedback") or not msg.get("id"):
+        return
+    rating = st.feedback("thumbs", key=f"fb_{msg['id']}")  # 1 = up, 0 = down
+    if rating is not None and rating != msg.get("feedback"):
+        msg["feedback"] = rating
+        try:
+            set_feedback(msg["id"], rating)
+        except Exception:
+            pass  # analytics must never break the chat
+
+
 if st.session_state.vectorstore is None:
     st.info("👈 Upload one or more PDFs in the sidebar and click **Process documents** to start chatting.")
 else:
@@ -343,26 +373,50 @@ else:
             for name in stats["names"]:
                 st.markdown(f'<span class="source-chip">{name}</span>', unsafe_allow_html=True)
 
-    for msg in st.session_state.chat_history:
+    insights = st.session_state.insights or {}
+    if insights.get("summary"):
+        with st.expander("📝 Document summary"):
+            st.markdown(insights["summary"])
+
+    history = st.session_state.chat_history
+    for msg in history:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
-            if msg.get("sources"):
-                with st.expander(f"🔎 {len(msg['sources'])} source excerpt(s)"):
-                    for s in msg["sources"]:
-                        st.markdown(f'<span class="source-chip">{s["label"]}</span>', unsafe_allow_html=True)
-                        st.caption(s["snippet"])
+            if msg["role"] == "assistant":
+                render_sources(msg.get("sources"))
+                render_feedback(msg)
 
-    if prompt := st.chat_input("Ask a question about your document(s)..."):
+    # 🔄 Regenerate the last answer
+    if len(history) >= 2 and history[-1]["role"] == "assistant":
+        if st.button("🔄 Regenerate answer"):
+            st.session_state.pending_prompt = history[-2]["content"]
+            del history[-2:]
+            st.rerun()
+
+    # 💡 Suggested starter questions (only on an empty chat)
+    if not history and insights.get("questions"):
+        st.markdown("**💡 Try asking:**")
+        for j, q in enumerate(insights["questions"]):
+            if st.button(q, key=f"sugg_{j}", use_container_width=True):
+                st.session_state.pending_prompt = q
+                st.rerun()
+
+    pending = st.session_state.pending_prompt
+    st.session_state.pending_prompt = None
+    prompt = st.chat_input("Ask a question about your document(s)...") or pending
+
+    if prompt:
         st.session_state.chat_history.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.markdown(prompt)
 
-               # Build LangChain message objects from prior turns (trimmed to save free-tier tokens)
+        # Build LangChain message objects from prior turns (trimmed to save free-tier tokens)
         lc_history = []
         for m in trim_history(st.session_state.chat_history[:-1], max_messages=6):
             cls = HumanMessage if m["role"] == "user" else AIMessage
             lc_history.append(cls(content=m["content"]))
 
+        answered = False
         with st.chat_message("assistant"):
             try:
                 if not groq_api_key:
@@ -382,16 +436,22 @@ else:
                         if chunk.get("answer"):
                             yield chunk["answer"]
 
+                t0 = time.perf_counter()
                 answer = st.write_stream(answer_stream())
+                latency_ms = int((time.perf_counter() - t0) * 1000)
                 sources = format_sources(holder["context"])
-                if sources:
-                    with st.expander(f"🔎 {len(sources)} source excerpt(s)"):
-                        for s_ in sources:
-                            st.markdown(f'<span class="source-chip">{s_["label"]}</span>', unsafe_allow_html=True)
-                            st.caption(s_["snippet"])
+
+                try:
+                    interaction_id = log_interaction(prompt, answer, model_name, latency_ms, len(sources))
+                except Exception:
+                    interaction_id = None  # analytics must never break the chat
 
                 st.session_state.chat_history.append({
-                    "role": "assistant", "content": answer, "sources": sources,
+                    "role": "assistant", "content": answer, "sources": sources, "id": interaction_id,
                 })
+                answered = True
             except Exception as e:
                 st.error(friendly_error(e))
+
+        if answered:
+            st.rerun()  # re-draw from history so 👍/👎 and 🔄 appear on the new answer

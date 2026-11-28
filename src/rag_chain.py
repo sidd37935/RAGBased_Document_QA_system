@@ -42,7 +42,9 @@ def build_rag_chain(vectorstore, groq_api_key: str, model_name: str = "llama-3.3
     contextualize_q_prompt = ChatPromptTemplate.from_messages([
         ("system", "Given the chat history and the latest user question, formulate a standalone "
                    "question which can be understood without the chat history. Do NOT answer the "
-                   "question, just reformulate it if needed, otherwise return it as is."),
+                   "question, just reformulate it if needed, otherwise return it as is. Keep the question "
+                   "in the same language the user wrote it in."),
+
         MessagesPlaceholder("chat_history"),
         ("human", "{input}"),
     ])
@@ -52,7 +54,9 @@ def build_rag_chain(vectorstore, groq_api_key: str, model_name: str = "llama-3.3
         ("system",
          "You are an intelligent document assistant. Answer the user's question using ONLY the "
          "context below. Be concise and accurate. If the answer isn't in the context, say you "
-         "don't know rather than guessing.\n\n{context}"),
+         "don't know rather than guessing. Always reply in the same language and script as the "
+         "user's latest question (for example, reply in Hinglish if they write Hinglish in "
+         "Roman letters), even when the document itself is in another language.\n\n{context}"),
         MessagesPlaceholder("chat_history"),
         ("human", "{input}"),
     ])
